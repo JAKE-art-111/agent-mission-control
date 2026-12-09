@@ -7,6 +7,23 @@
 
   var API_BASE = window.MC_API_BASE || '';
 
+  // 从当前页面 URL 或全局配置读取访问令牌，附加到数据请求（后端启用 token 时必需）
+  function getToken() {
+    if (window.MC_TOKEN) return window.MC_TOKEN;
+    try {
+      var qs = new URLSearchParams(window.location.search);
+      return qs.get('token') || '';
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function apiUrl(path) {
+    var t = getToken();
+    if (!t) return API_BASE + path;
+    return API_BASE + path + (path.indexOf('?') >= 0 ? '&' : '?') + 'token=' + encodeURIComponent(t);
+  }
+
   function LiveSource() {
     this.agents = [];
     this.tasks = [];
@@ -18,7 +35,7 @@
 
   LiveSource.prototype.connect = function () {
     var self = this;
-    var url = API_BASE + '/api/stream';
+    var url = apiUrl('/api/stream');
     try {
       this._es = new EventSource(url);
     } catch (e) {
@@ -49,7 +66,7 @@
 
   LiveSource.prototype._fallbackPoll = function () {
     var self = this;
-    fetch(API_BASE + '/api/snapshot')
+    fetch(apiUrl('/api/snapshot'))
       .then(function (r) { return r.json(); })
       .then(function (snap) { self._apply(snap); if (self.onDelta) self.onDelta(snap); })
       .catch(function () {});

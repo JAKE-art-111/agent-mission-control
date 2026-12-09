@@ -6,10 +6,20 @@ Agent Mission Control — DeepSeek Harness 实时数据后端
 数据源：~/.dsh/sessions/**/session.v4.jsonl(.zstd)
 输出：  /api/snapshot  (JSON 快照)
         /api/stream    (SSE 实时推送)
-静态：  同目录前端资源（agent-mission-control.html / assets / _shared）
+静态：  仅白名单 assets/ 与 _shared/ 目录
 
-启动：  python server.py [port]    (默认 8866)
-手机访问：http://<本机局域网IP>:<port>/
+安全：
+  - 默认绑定 127.0.0.1（仅本机可访问），无远程暴露。
+  - 需远程/局域网访问时显式设置 token：
+      AMC_TOKEN=xxx python server.py 8866
+    或  python server.py 8866 xxx
+    此时绑定 0.0.0.0，且所有数据接口要求 token。
+    访问： http://<IP>:<port>/?token=xxx
+  - 静态资源仅允许白名单子目录，拒绝点文件与 .git。
+  - 数据接口不发送 CORS 头（同源访问）。
+  - SSE 并发有上限，客户端队列有界。
+
+启动：  python server.py [port] [token]
 """
 import os, sys, json, time, threading, hashlib, urllib.parse
 from http.server import HTTPServer, BaseHTTPRequestHandler
@@ -29,12 +39,24 @@ SESSION_ROOT = os.path.expanduser("~/.dsh/sessions")
 STATIC_DIR = os.path.dirname(os.path.abspath(__file__))
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8866
 
+# 访问令牌：未设置则仅绑定回环地址（安全默认）；设置后绑定 0.0.0.0 并要求认证。
+TOKEN = os.environ.get("AMC_TOKEN", "")
+if not TOKEN and len(sys.argv) > 2:
+    TOKEN = sys.argv[2]
+BIND_HOST = "0.0.0.0" if TOKEN else "127.0.0.1"
+
+# 静态资源白名单（仅这两个子目录可被提供）
+ALLOWED_PREFIXES = ("assets/", "_shared/")
+
+# SSE 并发上限
+MAX_SSE_CLIENTS = 50
+_sse_sem = threading.BoundedSemaphore(MAX_SSE_CLIENTS)
+
 # 项目目录名 -> 人类可读 cwd：'--D-sheji--' -> 'D:\\sheji'
 def decode_project(name):
     s = name.strip("-")
     if not s:
         return name
-    # '--D-sheji--' -> 去掉首尾的 '--' 后是 'D-sheji'，还原为 'D:\sheji'
     parts = s.split("-")
     if len(parts) >= 2 and len(parts[0]) == 1:
         drive = parts[0].upper() + ":"
@@ -133,10 +155,12 @@ def parse_session(dir_path):
     if not header:
         return None
 
-    sid = header.get("id") or os.path.basename(dir_path)
-    cwd = header.get("cwd", "")
+    # 强制转换为字符串，避免非字符串 id 导致客户端渲染崩溃
+    sid = str(header.get("id") or os.path.basename(dir_path))
+    cwd = str(header.get("cwd", "") or "")
     createdAt = header.get("createdAt", 0)
-    preset = header.get("agentPreset", "standard")
+    if not isinstance(createdAt, (int, float)):
+        createdAt = 0
 
     # 标题：优先 session/title，否则用户消息摘要，否则项目名
     title = ""
@@ -146,7 +170,7 @@ def parse_session(dir_path):
             t = e["data"]["title"]
             if t.startswith("@"):
                 t = t[1:]
-            title = t.strip()
+            title = str(t).strip()
             break
     if not title:
         for e in events:
@@ -177,9 +201,11 @@ def parse_session(dir_path):
     for e in events:
         t = e.get("type")
         ts = e.get("time", 0)
-        if ts:
+        if isinstance(ts, (int, float)) and ts:
             last_activity = max(last_activity, ts)
         data = e.get("data", {})
+        if not isinstance(data, dict):
+            data = {}
 
         if t == "turn/start":
             turn_started += 1
@@ -193,13 +219,11 @@ def parse_session(dir_path):
         elif t == "assistant/message":
             content = data.get("message", {}).get("content", [])
             txt = extract_text(content)
-            # 估算 token
             total_tokens += len(txt) // 3
-            # 取 reasoning / text 作为思考轨迹
             if isinstance(content, list):
                 for c in content:
                     if isinstance(c, dict) and c.get("type") == "reasoning" and c.get("text"):
-                        push_trace("think", "思考", c["text"][:90], ts)
+                        push_trace("think", "思考", str(c["text"])[:90], ts)
                         break
                 else:
                     if txt:
@@ -211,6 +235,8 @@ def parse_session(dir_path):
             try:
                 a = json.loads(args) if args else {}
             except Exception:
+                a = {}
+            if not isinstance(a, dict):
                 a = {}
             if name in ("read", "grep", "glob", "advanced_search", "web_search", "platform_search", "research"):
                 fp = a.get("file_path") or a.get("path") or (a.get("query", "")[:40])
@@ -230,9 +256,9 @@ def parse_session(dir_path):
                     f[1] += deln
             elif name in ("pwsh", "bash", "terminal"):
                 cmd = (a.get("command", "") or a.get("cmd", "") or "")[:70]
-                push_trace("run", "执行", cmd, ts)
+                push_trace("run", "执行", str(cmd), ts)
             else:
-                push_trace("run", name, (str(a)[:70] if a else ""), ts)
+                push_trace("run", str(name), (str(a)[:70] if a else ""), ts)
 
         elif t == "job/registered":
             job_feed.append((ts, "启动任务 · " + str(data.get("label", ""))[:60]))
@@ -246,29 +272,31 @@ def parse_session(dir_path):
     running = turn_started > turn_ended
     status = "running" if running else "done"
 
-    # 进度：running 时按已结束 step 比例，压到 5~95；done 100
     if status == "done":
         progress = 100
     else:
         base = step_ended
         progress = min(95, max(5, int(base / (base + 2) * 100))) if base else 12
 
-    # 阶段：真实 DSH 没有固定六阶段，按最新活动类型映射 0..5
     phase_idx = min(5, step_ended // 2) if status == "running" else 5
 
     elapsed = max(0, int((last_activity - createdAt) / 1000)) if createdAt else 0
     tokens = max(total_tokens, 200)
 
     trace = trace[-18:]
-    file_rows = [{"name": k, "a": v[0], "d": v[1]} for k, v in list(files.items())[:8]]
+    file_rows = [{"name": str(k), "a": int(v[0]), "d": int(v[1])} for k, v in list(files.items())[:8]]
     feed_rows = []
     for ts, msg in job_feed[-12:]:
-        feed_rows.append({"time": fmt_time(ts), "msg": msg})
+        feed_rows.append({"time": fmt_time(ts), "msg": str(msg)})
+
+    # 仅返回用于显示的标识符（项目 basename），不返回绝对 cwd 路径
+    _decoded = decode_project(project_of_cwd(cwd))
+    display_cwd = _decoded.replace("\\", "/").rstrip("/").split("/")[-1] if _decoded else "会话"
 
     return {
         "id": sid,
         "title": title,
-        "cwd": cwd,
+        "cwd": display_cwd,
         "agent": project_of_cwd(cwd),
         "status": status,
         "progress": progress,
@@ -319,10 +347,12 @@ def _scan_impl():
                 continue
             running = sum(1 for s in sessions if s["status"] == "running")
             latest = sessions[0]
+            _name = decode_project(proj)
+            _name = _name.replace("\\", "/").rstrip("/").split("/")[-1] if _name else proj
             agents[proj] = {
                 "id": proj,
-                "name": decode_project(proj),
-                "short": (os.path.basename(decode_project(proj)) or proj)[:4].upper(),
+                "name": _name,
+                "short": (os.path.basename(_name) or proj)[:4].upper(),
                 "color": color_for(proj),
                 "status": "running" if running else "idle",
                 "task": latest["title"][:30],
@@ -334,11 +364,11 @@ def _scan_impl():
 
     tasks.sort(key=lambda x: x.get("lastActivity", 0), reverse=True)
 
-    # 今日统计（粗略：活跃会话数 / token 总量）
     done = sum(1 for t in tasks if t["status"] == "done")
     running = sum(1 for t in tasks if t["status"] == "running")
     tokens_total = sum(t["tokens"] for t in tasks)
 
+    # 不再返回 sessionsRoot（泄露主目录路径）；cwd 已改为显示名
     return {
         "ts": int(time.time() * 1000),
         "agents": list(agents.values()),
@@ -349,7 +379,6 @@ def _scan_impl():
             "tokensToday": tokens_total,
             "costToday": round(tokens_total * 0.000015, 2),
         },
-        "sessionsRoot": SESSION_ROOT,
     }
 
 
@@ -385,13 +414,16 @@ def watcher_loop():
 
 
 class Queue:
-    """极简线程安全队列。"""
-    def __init__(self):
+    """有界线程安全队列：满时丢弃最旧快照，防止慢客户端导致内存无限增长。"""
+    def __init__(self, maxsize=4):
         self._items = []
+        self._maxsize = maxsize
         self._cv = threading.Condition()
 
     def put(self, item):
         with self._cv:
+            if len(self._items) >= self._maxsize:
+                self._items.pop(0)
             self._items.append(item)
             self._cv.notify_all()
 
@@ -410,11 +442,24 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    def _authed(self):
+        """数据接口认证：未设置 TOKEN 时不要求（但此时仅绑定 127.0.0.1）。"""
+        if not TOKEN:
+            return True
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        if qs.get("token", [""])[0] == TOKEN:
+            return True
+        auth = self.headers.get("Authorization", "")
+        if auth == "Bearer " + TOKEN:
+            return True
+        return False
+
     def _send(self, code, ctype, body=b""):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
-        self.send_header("Access-Control-Allow-Origin", "*")
+        # 不发送 Access-Control-Allow-Origin（同源访问，避免跨源读取）
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if body:
@@ -425,16 +470,31 @@ class Handler(BaseHTTPRequestHandler):
 
         if path in ("/", "/index.html", "/agent-mission-control.html"):
             p = os.path.join(STATIC_DIR, "agent-mission-control.html")
-            self._send(200, "text/html; charset=utf-8", open(p, "rb").read())
+            try:
+                body = open(p, "rb").read()
+            except OSError:
+                self._send(404, "text/plain; charset=utf-8", b"not found")
+                return
+            self._send(200, "text/html; charset=utf-8", body)
             return
 
         if path == "/api/snapshot":
+            if not self._authed():
+                self._send(401, "application/json; charset=utf-8", b'{"error":"unauthorized"}')
+                return
             snap = scan()
             self._send(200, "application/json; charset=utf-8",
                        json.dumps(snap, ensure_ascii=False).encode("utf-8"))
             return
 
         if path == "/api/stream":
+            if not self._authed():
+                self._send(401, "application/json; charset=utf-8", b'{"error":"unauthorized"}')
+                return
+            # 并发上限：超出返回 503
+            if not _sse_sem.acquire(blocking=False):
+                self._send(503, "text/plain; charset=utf-8", b"too many streams")
+                return
             q = Queue()
             with _lock:
                 _clients.append(q)
@@ -442,10 +502,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Connection", "keep-alive")
-            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             try:
-                # 首帧
                 snap = scan()
                 self.wfile.write(b"event: snapshot\n")
                 self.wfile.write(b"data: " + json.dumps(snap, ensure_ascii=False).encode("utf-8") + b"\n\n")
@@ -467,12 +526,24 @@ class Handler(BaseHTTPRequestHandler):
                 with _lock:
                     if q in _clients:
                         _clients.remove(q)
+                _sse_sem.release()
             return
 
-        # 静态资源
+        # 静态资源：仅白名单子目录，拒绝点文件/点目录与 .git
         rel = urllib.parse.unquote(path.lstrip("/"))
-        fp = os.path.normpath(os.path.join(STATIC_DIR, rel))
-        if not fp.startswith(os.path.normpath(STATIC_DIR)) or not os.path.isfile(fp):
+        segments = rel.split("/")
+        if any(seg.startswith(".") for seg in segments):
+            self._send(404, "text/plain; charset=utf-8", b"not found")
+            return
+        if not rel.startswith(ALLOWED_PREFIXES):
+            self._send(404, "text/plain; charset=utf-8", b"not found")
+            return
+        fp = os.path.realpath(os.path.join(STATIC_DIR, rel))
+        base = os.path.realpath(STATIC_DIR)
+        if not (fp == base or fp.startswith(base + os.sep)):
+            self._send(404, "text/plain; charset=utf-8", b"not found")
+            return
+        if not os.path.isfile(fp):
             self._send(404, "text/plain; charset=utf-8", b"not found")
             return
         ctype = "application/octet-stream"
@@ -484,18 +555,26 @@ class Handler(BaseHTTPRequestHandler):
             ctype = "text/html; charset=utf-8"
         elif fp.endswith(".ttf"):
             ctype = "font/ttf"
-        self._send(200, ctype, open(fp, "rb").read())
+        try:
+            body = open(fp, "rb").read()
+        except OSError:
+            self._send(404, "text/plain; charset=utf-8", b"not found")
+            return
+        self._send(200, ctype, body)
 
 
 def main():
     threading.Thread(target=watcher_loop, daemon=True).start()
-    httpd = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
-    print(f"Agent Mission Control 后端已启动")
+    httpd = ThreadingHTTPServer((BIND_HOST, PORT), Handler)
+    print("Agent Mission Control 后端已启动")
     print(f"  数据源: {SESSION_ROOT}")
-    print(f"  本机访问:  http://127.0.0.1:{PORT}/")
-    print(f"  手机访问:  http://<本机局域网IP>:{PORT}/")
-    print(f"  API:       http://127.0.0.1:{PORT}/api/snapshot")
-    print(f"  SSE:       http://127.0.0.1:{PORT}/api/stream")
+    if TOKEN:
+        print(f"  绑定:   {BIND_HOST}:{PORT}（已启用访问令牌）")
+        print(f"  访问:   http://<IP>:{PORT}/?token={TOKEN}")
+    else:
+        print(f"  绑定:   {BIND_HOST}:{PORT}（仅本机可访问，未设置令牌）")
+        print(f"  访问:   http://127.0.0.1:{PORT}/")
+        print("  需远程访问时设置令牌：AMC_TOKEN=xxx python server.py 8866")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

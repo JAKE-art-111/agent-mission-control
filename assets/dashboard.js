@@ -45,8 +45,8 @@
       var pill = a.status === 'running'
         ? '<span class="status-pill status-running">运行中</span>'
         : '<span class="status-pill status-idle">空闲</span>';
-      html += '<div class="agent-item" data-agent="' + a.id + '" style="--c:' + (a.color || '#4f8cff') + '">'
-        + '<div class="agent-avatar" style="color:' + (a.color || '#4f8cff') + ';border-color:' + (a.color || '#4f8cff') + '55">' + (a.short || 'DSH') + '</div>'
+      html += '<div class="agent-item" data-agent="' + escAttr(a.id) + '" style="--c:' + escAttr(a.color || '#4f8cff') + '">'
+        + '<div class="agent-avatar" style="color:' + escAttr(a.color || '#4f8cff') + ';border-color:' + escAttr(a.color || '#4f8cff') + '55">' + esc(a.short || 'DSH') + '</div>'
         + '<div class="agent-info">'
         + '<div class="agent-name">' + esc(a.name) + ' ' + pill + '</div>'
         + '<div class="agent-task">' + esc(a.task || '—') + '</div>'
@@ -142,7 +142,7 @@
     $('#ringBar').style.strokeDashoffset = C * (1 - (t.progress || 0) / 100);
     $('#ringNum').textContent = Math.floor(t.progress || 0) + '%';
     $('#dPhase').textContent = t.status === 'done' ? '已完成' : '当前阶段：' + (PHASES[t.phaseIdx || 0] || '进行中');
-    $('#dStep').textContent = '会话 ' + t.id.slice(0, 8);
+    $('#dStep').textContent = '会话 ' + String(t.id == null ? '' : t.id).slice(0, 8);
   }
 
   function updateDetailMeta(t) {
@@ -185,9 +185,24 @@
     var line = document.createElement('div');
     line.className = 'feed-line' + (lv ? ' ' + lv : '');
     var a = state.agentMap[agentId] || {};
-    line.innerHTML = '<span class="feed-time">' + (timeStr || '') + '</span>'
-      + '<span class="feed-agent" style="color:' + (a.color || '#4f8cff') + '">' + esc(a.short || '?') + '</span>'
-      + '<span class="feed-msg">' + msg + '</span>';
+
+    var timeEl = document.createElement('span');
+    timeEl.className = 'feed-time';
+    timeEl.textContent = timeStr || '';
+
+    var agentEl = document.createElement('span');
+    agentEl.className = 'feed-agent';
+    if (a.color) agentEl.style.color = a.color;
+    agentEl.textContent = a.short || '?';
+
+    var msgEl = document.createElement('span');
+    msgEl.className = 'feed-msg';
+    msgEl.textContent = msg == null ? '' : msg;  // textContent 赋值，杜绝 HTML 注入
+
+    line.appendChild(timeEl);
+    line.appendChild(agentEl);
+    line.appendChild(msgEl);
+
     box.appendChild(line);
     while (box.children.length > 80) box.removeChild(box.firstChild);
     box.scrollTop = box.scrollHeight;
@@ -335,6 +350,11 @@
   function esc(s) {
     return String(s == null ? '' : s)
       .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
+  // 属性上下文转义：额外转义引号，防止属性逃逸
+  function escAttr(s) {
+    return esc(s).replace(/"/g, '&quot;').replace(/'/g, '&#39;').replace(/`/g, '&#96;');
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
