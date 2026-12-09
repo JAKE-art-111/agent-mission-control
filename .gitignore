@@ -1,0 +1,13 @@
+# 依赖与二进制工具（体积大，不入库）
+tools/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# 系统 / 编辑器
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
